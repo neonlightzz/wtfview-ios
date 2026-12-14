@@ -44,6 +44,7 @@ static atomic_int have_ids;
 static atomic_int tap_fd = -1;          // connection to wtfview_srv
 static atomic_int inject_rmvt;          // server asked for a session
 static atomic_int virtual_session;      // daemon is streaming to us, not USB
+static atomic_int forward = 1;          // send frames to wtfview_srv (off while nobody watches)
 static atomic_int reader_tid;           // thread blocked in read(ep1)
 
 static void resolve(void) {
@@ -108,8 +109,11 @@ static void *tap_thread(void *arg) {
         if (r <= 0) {
             LOG("wtfview_srv gone");
             drop_tap(fd);
+            atomic_store(&forward, 1);
             continue;
         }
+        if (r == 4 && memcmp(msg, "PAUS", 4) == 0) { atomic_store(&forward, 0); continue; }
+        if (r == 4 && memcmp(msg, "PLAY", 4) == 0) { atomic_store(&forward, 1); continue; }
         if (r == 4 && memcmp(msg, "RMVT", 4) == 0 && !atomic_load(&virtual_session)) {
             atomic_store(&inject_rmvt, 1);
             int tid = atomic_load(&reader_tid);
@@ -175,7 +179,7 @@ ssize_t write(int fd, const void *buf, size_t n) {
     resolve();
     if (atomic_load(&virtual_session) && classify(fd) == 2) {
         int t = atomic_load(&tap_fd);
-        if (t >= 0 && send(t, buf, n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
+        if (t >= 0 && atomic_load(&forward) && send(t, buf, n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
             errno != EAGAIN && errno != EWOULDBLOCK && errno != EMSGSIZE && errno != ENOBUFS) {
             drop_tap(t);
         }

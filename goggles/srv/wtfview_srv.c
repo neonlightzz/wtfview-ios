@@ -333,6 +333,30 @@ static int any_client(void) {
     return 0;
 }
 
+// Work only while someone watches. With no viewer: the OSD sniffer socket is closed
+// (it would otherwise copy every IP packet inside the goggles), the tap is told to
+// stop forwarding video ("PAUS"), and the goggles' battery is not read.
+static int viewers_on = -1;   // last state applied (-1: not yet)
+
+static void tap_tell_viewers(int on) {
+    if (tap_fd >= 0) send(tap_fd, on ? "PLAY" : "PAUS", 4, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+static void apply_viewers(void) {
+    int on = any_client();
+    if (on == viewers_on) return;
+    viewers_on = on;
+    if (on && sniff_fd < 0) {
+        sniff_fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IP));
+        if (sniff_fd < 0) perror("sniff socket (OSD disabled)");
+    } else if (!on && sniff_fd >= 0) {
+        close(sniff_fd);
+        sniff_fd = -1;
+    }
+    tap_tell_viewers(on);
+    logf_(on ? "viewer connected: OSD sniffer and video on" : "no viewers: OSD sniffer and video forwarding off");
+}
+
 static void maybe_request_session(void) {
     if (tap_fd >= 0 && !session_requested && any_client()) {
         if (send(tap_fd, "RMVT", 4, MSG_NOSIGNAL) == 4) {
@@ -410,6 +434,7 @@ static void on_tap_message(void) {
     if (n == 5 && memcmp(frame_buf, "HELO", 4) == 0) {
         session_requested = frame_buf[4] == '1';
         logf_("tap connected, session already running: %d", session_requested);
+        tap_tell_viewers(any_client());
         maybe_request_session();
         return;
     }
@@ -476,9 +501,8 @@ int main(int argc, char **argv) {
     }
     tap_listen = listen_tap();
     tcp_listen = listen_tcp(port);
-    sniff_fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IP));
-    if (sniff_fd < 0) perror("sniff socket (OSD disabled)");
     logf_("wtfview_srv listening on tcp/%d", port);
+    apply_viewers();
 
     time_t last_telem = 0, last_stats = time(NULL);
     unsigned long last_frames = 0;
@@ -497,7 +521,7 @@ int main(int argc, char **argv) {
             ci[i] = np;
             p[np++] = (struct pollfd){clients[i].fd, (short)(POLLIN | (pending(&clients[i]) ? POLLOUT : 0)), 0};
         }
-        poll(p, (nfds_t)np, 200);
+        poll(p, (nfds_t)np, any_client() ? 200 : 1000);
 
         if (p[0].revents & POLLIN) {
             int fd = accept4(tap_listen, NULL, NULL, SOCK_CLOEXEC);
@@ -530,7 +554,8 @@ int main(int argc, char **argv) {
         }
 
         time_t now = time(NULL);
-        if (now != last_telem) { last_telem = now; send_goggles_telemetry(); }
+        apply_viewers();
+        if (now != last_telem && viewers_on) { last_telem = now; send_goggles_telemetry(); }
         if (now - last_stats >= 10) {
             logf_("tap %s, video %.1f fps", tap_fd >= 0 ? "up" : "down",
                   (tap_frames - last_frames) / (double)(now - last_stats));

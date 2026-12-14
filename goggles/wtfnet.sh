@@ -5,7 +5,9 @@
 # USB functions and runs wtfview_srv, which streams H.264 + OSD + telemetry
 # over TCP port 8554 (video via libwtfview_tap.so inside dji_gls_wm150).
 #
-#   sh wtfnet.sh start    # add ECM, DHCP, stream server, Safari test page
+#   sh wtfnet.sh start    # add ECM, DHCP, stream server
+#   sh wtfnet.sh start debug   # same, plus a Safari test page (:8080) and a link
+#                              # log every second (sh wtfnet.sh diag)
 #   sh wtfnet.sh stop     # remove ECM, stop services (stock USB layout)
 #   sh wtfnet.sh status
 #
@@ -14,6 +16,7 @@
 # Nothing here is persistent: rebooting the goggles restores stock USB.
 
 ACTION=${1:-start}
+DEBUG=$2
 DIR=$(cd "$(dirname "$0")" && pwd)
 RUN=/tmp/wtfview
 G=/sys/kernel/config/usb_gadget/g1
@@ -29,7 +32,7 @@ log() { echo "$(date +%T) $*" | tee -a "$LOG"; }
 # start/stop briefly detach USB, which drops an adb session running this script and
 # would kill it half way (USB left off until a reboot). So always finish detached.
 if [ "$ACTION" = start -o "$ACTION" = stop ] && [ -z "$WTFNET_DETACHED" ]; then
-  WTFNET_DETACHED=1 busybox setsid sh "$0" "$ACTION" > /dev/null 2>&1 < /dev/null &
+  WTFNET_DETACHED=1 busybox setsid sh "$0" "$ACTION" $DEBUG > /dev/null 2>&1 < /dev/null &
   echo "wtfnet $ACTION running in the background (USB reconnects in a few seconds)."
   echo "Check with: sh $0 status   (log: $LOG)"
   exit 0
@@ -126,7 +129,12 @@ EOF
   busybox setsid "$DIR/wtfview_srv" $PORT >> "$RUN/srv.log" 2>&1 < /dev/null &
   echo $! > "$RUN/srv.pid"
 
-  # Link test page: open http://192.168.243.1:8080 in Safari on the phone
+  if [ "$DEBUG" != debug ]; then
+    log "ready: $IFACE $IP, stream tcp/$PORT"
+    exit 0
+  fi
+
+  # Debug extras. Link test page: open http://192.168.243.1:8080 in Safari on the phone
   mkdir -p "$RUN/www"
   echo "<html><meta name=viewport content='width=device-width'><body style='font:20px -apple-system,sans-serif;padding:20px'><h2>WTFView: goggles link OK</h2><p>Goggles $IP, stream on tcp port $PORT.</p></body></html>" > "$RUN/www/index.html"
   busybox setsid busybox httpd -f -p $IP:8080 -h "$RUN/www" > /dev/null 2>&1 < /dev/null &
@@ -156,7 +164,7 @@ EOF
     done' > /dev/null 2>&1 < /dev/null &
   echo $! > "$RUN/diag.pid"
 
-  log "ready: $IFACE $IP, stream tcp/$PORT, test page http://$IP:8080"
+  log "ready: $IFACE $IP, stream tcp/$PORT, test page http://$IP:8080, link log on (debug)"
   ;;
 stop)
   stop_services

@@ -53,7 +53,7 @@ it for 7 days; re-sideload after that. Enable *Developer Mode* on the iPhone if 
 ## 4. Fly
 
 1. Goggles USB-C → camera adapter → iPhone (the adapter's Lightning passthrough can power it).
-2. Check the link: open http://192.168.243.1:8080 in Safari. You should see "goggles link OK".
+2. Check the link (only when started with `sh /opt/wtfview/wtfnet.sh start debug`): open http://192.168.243.1:8080 in Safari. You should see "goggles link OK".
    The goggles' network shows up in Settings as an Ethernet entry.
 3. Open WTFView and allow *Local Network* access when asked.
 
