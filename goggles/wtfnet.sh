@@ -27,7 +27,7 @@ LOG=$RUN/wtfnet.log
 log() { echo "$(date +%T) $*" | tee -a "$LOG"; }
 
 stop_services() {
-  for p in udhcpd srv httpd; do
+  for p in udhcpd srv httpd diag; do
     [ -f "$RUN/$p.pid" ] && kill "$(cat "$RUN/$p.pid")" 2>/dev/null
     rm -f "$RUN/$p.pid"
   done
@@ -123,6 +123,30 @@ EOF
   busybox setsid busybox httpd -f -p $IP:8080 -h "$RUN/www" > /dev/null 2>&1 < /dev/null &
   echo $! > "$RUN/httpd.pid"
 
+  # Link diagnostics: one line per change in USB state, ECM traffic, DHCP leases or
+  # stream clients, so a phone session can be checked afterwards (sh wtfnet.sh diag).
+  busybox setsid sh -c '
+    prev=""
+    while true; do
+      st=$(cat /sys/class/udc/f0100000.usb/state)
+      cfg=$(cat '"$G"'/configs/c.1/strings/0x409/configuration 2>/dev/null)
+      rx=$(cat /sys/class/net/'"$IFACE"'/statistics/rx_packets)
+      tx=$(cat /sys/class/net/'"$IFACE"'/statistics/tx_packets)
+      car=$(cat /sys/class/net/'"$IFACE"'/carrier 2>/dev/null)
+      lease=$(busybox dumpleases -f '"$RUN"'/udhcpd.leases 2>/dev/null | busybox tail -n +2 | busybox awk "{print \$2}" | busybox tr "\n" " ")
+      cl=$(busybox netstat -tn 2>/dev/null | busybox grep -c ":'"$PORT"' .*ESTABLISHED")
+      cur="usb=$st carrier=$car rx=$rx tx=$tx leases=[$lease] clients=$cl"
+      # traffic counters alone change constantly: log them at most every 10 s
+      key="usb=$st carrier=$car leases=[$lease] clients=$cl"
+      now=$(date +%s)
+      if [ "$key" != "$prev" ] || [ $((now - last)) -ge 10 -a "$rx" != "$lastrx" ]; then
+        echo "$(date +%T) $cur" >> '"$RUN"'/diag.log
+        prev=$key; last=$now; lastrx=$rx
+      fi
+      sleep 1
+    done' > /dev/null 2>&1 < /dev/null &
+  echo $! > "$RUN/diag.pid"
+
   log "ready: $IFACE $IP, stream tcp/$PORT, test page http://$IP:8080"
   ;;
 stop)
@@ -133,11 +157,16 @@ stop)
   fi
   log "stopped"
   ;;
+diag)
+  cat "$RUN/diag.log" 2>/dev/null
+  echo "--- kernel"
+  dmesg | busybox grep -i -E 'ecm|usb0|configfs-gadget|USB_STATE|dwc3' | busybox tail -25
+  ;;
 status)
   ls -l $C | grep ' f[0-9]'
   ifconfig usb0 2>/dev/null | grep -E 'inet|RX bytes'
   busybox ps | grep -E 'udhcpd|wtfview_srv|httpd' | grep -v grep
   tail -5 "$RUN/srv.log" 2>/dev/null
   ;;
-*) echo "usage: $0 start|stop|status"; exit 1 ;;
+*) echo "usage: $0 start|stop|status|diag"; exit 1 ;;
 esac

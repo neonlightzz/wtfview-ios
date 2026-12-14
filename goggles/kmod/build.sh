@@ -42,6 +42,23 @@ grep -q dji_reserved "$H" || sed -i '/^struct usb_function_instance {/,/^};/ s/^
 grep -A8 '^struct usb_function_instance {' "$H"
 mkdir -p "$HERE/out"
 cp drivers/usb/gadget/function/f_ecm.c "$HERE/out/"
+# DJI's struct net_device is 0xc0 bytes bigger than this tree's, so the inline
+# netdev_priv() would point 0xc0 short of the kernel's struct eth_dev (crashed in
+# gether_connect when a host enabled the data interface). Use the kernel's offset,
+# read from its gether_set_gadget(): str r1, [r0, #0x5d8] = priv 0x5c0 + eth_dev.gadget 0x18.
+sed -i '/#include "u_ecm.h"/a \
+\
+/* WTFView: DJI kernel netdev_priv() offset, see build.sh */\
+#define WTF_NETDEV_PRIV_OFF 0x5c0\
+#define netdev_priv(d) ((void *)((char *)(d) + WTF_NETDEV_PRIV_OFF))' "$HERE/out/f_ecm.c"
+cp "$HERE/wtf_ecm_check.h" "$HERE/out/"
+sed -i '/#define netdev_priv(d)/a #include "wtf_ecm_check.h"' "$HERE/out/f_ecm.c"
+sed -i '/\t\tecm_opts->bound = true;/{n;a \
+\tstatus = wtf_check_eth_dev(ecm_opts->net, cdev->gadget);\
+\tif (status)\
+\t\treturn status;
+}' "$HERE/out/f_ecm.c"
+grep -q WTF_NETDEV_PRIV_OFF "$HERE/out/f_ecm.c" && grep -q 'status = wtf_check_eth_dev' "$HERE/out/f_ecm.c" || { echo "f_ecm patch failed"; exit 1; }
 cp "$HERE/Kbuild" "$HERE/out/Kbuild"
 make -s -C "$KSRC" M="$HERE/out" HOSTCFLAGS="-fcommon -std=gnu89 -w" modules
 for k in "$HERE"/out/*.ko; do
