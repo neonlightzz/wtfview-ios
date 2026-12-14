@@ -36,6 +36,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <linux/filter.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -342,6 +343,32 @@ static void tap_tell_viewers(int on) {
     if (tap_fd >= 0) send(tap_fd, on ? "PLAY" : "PAUS", 4, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+// Kernel-side filter for the sniffer: pass only incoming, unfragmented UDP to or
+// from port 7655/7656. Without it every IP packet, including our own outgoing
+// video stream (~1800 packets/s), would be copied to us and dropped here.
+static void attach_sniff_filter(int fd) {
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),  // 0
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 11, 0),                 // 1 -> drop
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 9),                                         // 2 protocol
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 9),                        // 3 -> drop
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 6),                                         // 4 fragment
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x1fff, 7, 0),                           // 5 -> drop
+        BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),                                        // 6 x = IP header len
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),                                         // 7 source port
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7655, 5, 0),                               // 8 -> accept
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7656, 4, 0),                               // 9 -> accept
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),                                         // 10 dest port
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7655, 2, 0),                               // 11 -> accept
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7656, 1, 0),                               // 12 -> accept
+        BPF_STMT(BPF_RET | BPF_K, 0),                                                  // 13 drop
+        BPF_STMT(BPF_RET | BPF_K, 0xffff),                                             // 14 accept
+    };
+    struct sock_fprog prog = {(unsigned short)(sizeof code / sizeof code[0]), code};
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog) != 0)
+        perror("sniff filter (OSD still works, more CPU)");
+}
+
 static void apply_viewers(void) {
     int on = any_client();
     if (on == viewers_on) return;
@@ -349,6 +376,7 @@ static void apply_viewers(void) {
     if (on && sniff_fd < 0) {
         sniff_fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IP));
         if (sniff_fd < 0) perror("sniff socket (OSD disabled)");
+        else attach_sniff_filter(sniff_fd);
     } else if (!on && sniff_fd >= 0) {
         close(sniff_fd);
         sniff_fd = -1;
