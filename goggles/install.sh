@@ -3,7 +3,7 @@
 #
 #   sh install.sh            # copy files, enable the dji_gls video tap (needs a reboot once)
 #   sh install.sh --boot     # also start the iPhone link automatically at every boot
-#   sh install.sh --remove   # remove everything (then reboot the goggles)
+#   sh install.sh --remove   # remove everything and reboot the goggles
 #
 # Files on the goggles:
 #   /opt/wtfview/{wtfnet.sh,wtfview_srv,usb_f_ecm.ko}
@@ -15,8 +15,15 @@ ADB=${ADB:-adb}
 export MSYS_NO_PATHCONV=1
 
 if [ "$1" = "--remove" ]; then
-  $ADB shell "sh /opt/wtfview/wtfnet.sh stop 2>/dev/null; rm -f /opt/etc/dinit.d/boot.d/wtfview /opt/etc/dinit.d/wtfview /opt/etc/preload.d/dji_gls_wm150/libwtfview_tap.so /opt/etc/preload.d/libwtfview_tap.so; rm -rf /opt/wtfview; sync"
-  echo "Removed. Reboot the goggles to unload the video tap."
+  # Don't run "wtfnet.sh stop" here: it detaches USB, which cuts this adb session and
+  # kills the script half way (USB left off). Delete the files, then reboot: the
+  # reboot drops the USB network function, the module and the video tap.
+  $ADB shell "rm -f /opt/etc/dinit.d/boot.d/wtfview /opt/etc/dinit.d/wtfview /opt/etc/preload.d/dji_gls_wm150/libwtfview_tap.so /opt/etc/preload.d/libwtfview_tap.so; rm -rf /opt/wtfview; sync"
+  if $ADB shell "ls -d /opt/wtfview /opt/etc/preload.d/libwtfview_tap.so /opt/etc/preload.d/dji_gls_wm150/libwtfview_tap.so /opt/etc/dinit.d/wtfview 2>/dev/null" | grep -q .; then
+    echo "Some files could not be removed."; exit 1
+  fi
+  echo "Removed. Rebooting the goggles."
+  $ADB reboot
   exit 0
 fi
 

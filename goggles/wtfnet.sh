@@ -26,6 +26,15 @@ LOG=$RUN/wtfnet.log
 
 log() { echo "$(date +%T) $*" | tee -a "$LOG"; }
 
+# start/stop briefly detach USB, which drops an adb session running this script and
+# would kill it half way (USB left off until a reboot). So always finish detached.
+if [ "$ACTION" = start -o "$ACTION" = stop ] && [ -z "$WTFNET_DETACHED" ]; then
+  WTFNET_DETACHED=1 busybox setsid sh "$0" "$ACTION" > /dev/null 2>&1 < /dev/null &
+  echo "wtfnet $ACTION running in the background (USB reconnects in a few seconds)."
+  echo "Check with: sh $0 status   (log: $LOG)"
+  exit 0
+fi
+
 stop_services() {
   for p in udhcpd srv httpd diag; do
     [ -f "$RUN/$p.pid" ] && kill "$(cat "$RUN/$p.pid")" 2>/dev/null
