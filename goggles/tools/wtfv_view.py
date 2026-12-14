@@ -19,7 +19,10 @@ ffplay = shutil.which("ffplay") or "C:/ffmpeg/bin/ffplay.exe"
 player = subprocess.Popen(
     [ffplay, "-hide_banner", "-loglevel", "error", "-window_title", f"WTFView {host}",
      "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-probesize", "32",
-     "-analyzeduration", "0", "-sync", "ext", "-f", "h264", "-i", "-"],
+     "-analyzeduration", "0", "-sync", "ext", "-framerate", "60", "-f", "h264", "-i", "-",
+     # raw H.264 has no timestamps: give every frame pts 0 so ffplay shows it as soon
+     # as it is decoded instead of pacing it against a guessed frame rate
+     "-vf", "setpts=0"],
     stdin=subprocess.PIPE)
 
 s = socket.create_connection((host, port), timeout=5)

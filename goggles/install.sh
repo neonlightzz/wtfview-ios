@@ -42,5 +42,9 @@ if [ "$1" = "--boot" ]; then
 else
   echo "Installed. Start the iPhone link with:  adb shell sh /opt/wtfview/wtfnet.sh start"
 fi
-$ADB shell "grep -q wtfview_tap /proc/\$(busybox pidof dji_gls_wm150_original)/maps" \
-  && echo "Video tap is loaded." || echo "Reboot the goggles once so dji_gls loads the video tap."
+# (the goggles' adbd doesn't return exit codes, so check the output)
+if $ADB shell "busybox grep -c wtfview_tap /proc/\$(busybox pidof dji_gls_wm150_original)/maps" | grep -q '^[1-9]'; then
+  echo "Video tap is loaded."
+else
+  echo "Reboot the goggles once so dji_gls loads the video tap:  adb reboot"
+fi
