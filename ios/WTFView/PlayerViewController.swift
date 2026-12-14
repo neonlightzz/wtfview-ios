@@ -17,6 +17,8 @@ struct Telemetry {
     var fps = 0.0
     var mbps = 0.0
     var framesTotal = 0
+    var delayMs: Int?        // goggles -> iPhone screen, average over the last second
+    var delayMaxMs: Int?
 }
 
 final class PlayerViewController: UIViewController, StreamClientDelegate {
@@ -215,6 +217,9 @@ final class PlayerViewController: UIViewController, StreamClientDelegate {
             telemetry.fps = Double(statFrames) / dt
             telemetry.mbps = Double(statBytes) * 8 / dt / 1e6
             if statFrames == 0 { videoActive = false }   // stalled (air unit out of range / off)
+            let d = decoder.takeDelay()
+            telemetry.delayMs = d?.avg
+            telemetry.delayMaxMs = d?.max
             statFrames = 0
             statBytes = 0
             statStart = Date()
@@ -226,7 +231,8 @@ final class PlayerViewController: UIViewController, StreamClientDelegate {
         }
         let au = "AU: \(t.auTemp.map { "\($0)°C" } ?? "--°C")  \(t.auVolts.map { String(format: "%.1fV", $0) } ?? "--.-V")"
         let gls = "GLS: \(t.gogglesTemp.map { "\($0)°C" } ?? "--°C")  \(t.gogglesVolts.map { String(format: "%.1fV", $0) } ?? "--.-V")"
-        hudLabel.text = "\(au)  |  \(gls)  |  \(Int(t.fps.rounded())) FPS"
+        let delay = "DELAY: \(t.delayMs.map { "\($0)" } ?? "--")ms"
+        hudLabel.text = "\(au)  |  \(gls)  |  \(Int(t.fps.rounded())) FPS  |  \(delay)"
     }
 
     // MARK: StreamClientDelegate (stream queue)
@@ -249,8 +255,8 @@ final class PlayerViewController: UIViewController, StreamClientDelegate {
         }
     }
 
-    func streamClient(_ client: StreamClient, didReceiveFrame frame: [UInt8]) {
-        decoder.decode(frame: frame)
+    func streamClient(_ client: StreamClient, didReceiveFrame frame: [UInt8], sentAt: UInt64?) {
+        decoder.decode(frame: frame, sentAt: sentAt)
         statFrames += 1
         statBytes += frame.count
         telemetry.framesTotal += 1

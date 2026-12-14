@@ -20,6 +20,31 @@ final class H264Decoder {
     private var waitForKeyframe = true
 
     private(set) var framesDecoded = 0
+
+    // Goggles -> on screen delay of the frames shown since the last takeDelay()
+    private let delayLock = NSLock()
+    private var delaySum: UInt64 = 0
+    private var delayMax: UInt64 = 0
+    private var delayCount = 0
+
+    /// Average and worst delay (ms) since the last call, nil if nothing was measured.
+    func takeDelay() -> (avg: Int, max: Int)? {
+        delayLock.lock(); defer { delayLock.unlock() }
+        guard delayCount > 0 else { return nil }
+        let r = (Int(delaySum / UInt64(delayCount) / 1000), Int(delayMax / 1000))
+        delaySum = 0; delayMax = 0; delayCount = 0
+        return r
+    }
+
+    private func recordDelay(since sentAt: UInt64) {
+        let now = nowMicros()
+        guard now >= sentAt else { return }
+        let d = now - sentAt
+        guard d < 5_000_000 else { return }
+        delayLock.lock()
+        delaySum += d; delayCount += 1; delayMax = max(delayMax, d)
+        delayLock.unlock()
+    }
     private(set) var videoSize = CGSize.zero
 
     init(layer: AVSampleBufferDisplayLayer) {
@@ -74,7 +99,8 @@ final class H264Decoder {
         layer.enqueue(sample)
     }
 
-    func decode(frame: [UInt8]) {
+    /// `sentAt`: when the frame left the goggles, in `nowMicros()` time, if known.
+    func decode(frame: [UInt8], sentAt: UInt64? = nil) {
         if layer.status == .failed || layerNeedsFlush() {
             layer.flush()
             waitForKeyframe = true
@@ -118,6 +144,7 @@ final class H264Decoder {
             guard let self = self else { return }
             if status == noErr, let image = image {
                 self.display(image)
+                if let sentAt = sentAt { self.recordDelay(since: sentAt) }
                 self.framesDecoded += 1
             } else {
                 decodeFailed = true

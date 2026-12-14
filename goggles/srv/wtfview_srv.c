@@ -58,6 +58,13 @@
 
 #define PORT_VIDEO_END 7660
 #define PORT_VIDEO_MORE 7661
+// Latency measurement: 7662 (server -> client) comes right before each frame's
+// chunks: u64 LE microseconds (CLOCK_MONOTONIC) when the frame left dji_gls.
+// 7663 is a clock ping: the client sends u64 LE of its own clock, the server
+// echoes it followed by u64 LE of its clock, so the client can map the frame
+// stamps onto its own clock (NTP style) and show glass-to-glass delay.
+#define PORT_STAMP 7662
+#define PORT_PING 7663
 
 static const uint16_t small_ports[] = {7656, 7655, 7650};
 #define N_SMALL (sizeof small_ports / sizeof small_ports[0])
@@ -80,6 +87,8 @@ typedef struct {
     held_t held[N_SMALL];  // newest OSD/telemetry while video is skipped
     unsigned long frames, skipped, small_sent, small_merged;
     int max_queued;        // highest queued_frames since the last stats line
+    uint8_t rx[64];        // bytes from the client (clock pings)
+    size_t rx_len;
 } client_t;
 
 static client_t clients[MAX_CLIENTS];
@@ -105,6 +114,16 @@ static void logf_(const char *fmt, ...) {
 static int nonblock(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
 
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static void put_le64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
 
 static int small_index(uint16_t port) {
     for (size_t i = 0; i < N_SMALL; i++) if (small_ports[i] == port) return (int)i;
@@ -245,9 +264,11 @@ static int starts_with_sps(const uint8_t *f, size_t n) {
     return 0;
 }
 
-static void broadcast_frame(const uint8_t *f, size_t n) {
+static void broadcast_frame(const uint8_t *f, size_t n, uint64_t stamp_us) {
     int sps = starts_with_sps(f, n);
-    size_t need = n + 8 * (n / CHUNK + 1);
+    size_t need = n + 8 * (n / CHUNK + 1) + 16;
+    uint8_t stamp[8];
+    put_le64(stamp, stamp_us);
     last_video = time(NULL);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         client_t *c = &clients[i];
@@ -271,6 +292,7 @@ static void broadcast_frame(const uint8_t *f, size_t n) {
                 c->held[k].len = 0;
             }
         }
+        q_put(c, PORT_STAMP, stamp, sizeof stamp);
         for (size_t o = 0; o < n; o += CHUNK) {
             size_t k = n - o < CHUNK ? n - o : CHUNK;
             q_put(c, o + k < n ? PORT_VIDEO_MORE : PORT_VIDEO_END, f + o, (uint16_t)k);
@@ -280,6 +302,30 @@ static void broadcast_frame(const uint8_t *f, size_t n) {
         c->frames++;
         flush_client(c);
     }
+}
+
+// Answer clock pings: 'WTFV' 7663 len 8 | u64 client clock.
+static void on_client_data(client_t *c, size_t got) {
+    uint64_t t = now_us();
+    c->rx_len += got;
+    size_t i = 0;
+    while (c->rx_len - i >= 8) {
+        if (memcmp(c->rx + i, "WTFV", 4) != 0) { i++; continue; }
+        size_t n = le16(c->rx + i + 6);
+        if (n > sizeof c->rx - 8) { i++; continue; }
+        if (c->rx_len - i < 8 + n) break;
+        if (le16(c->rx + i + 4) == PORT_PING && n == 8) {
+            uint8_t pong[16];
+            memcpy(pong, c->rx + i + 8, 8);
+            put_le64(pong + 8, t);
+            q_put(c, PORT_PING, pong, sizeof pong);
+            flush_client(c);
+            if (c->fd < 0) return;
+        }
+        i += 8 + n;
+    }
+    memmove(c->rx, c->rx + i, c->rx_len - i);
+    c->rx_len -= i;
 }
 
 static int any_client(void) {
@@ -346,6 +392,7 @@ static void accept_client(void) {
     for (size_t k = 0; k < N_SMALL; k++) c->held[k].len = 0;
     c->wait_sps = 1;
     c->frames = c->skipped = c->small_sent = c->small_merged = 0;
+    c->rx_len = 0;
     logf_("client %s connected", c->addr);
     maybe_request_session();
 }
@@ -374,7 +421,7 @@ static void on_tap_message(void) {
         return;
     }
     tap_frames++;
-    broadcast_frame(frame_buf, (size_t)n);
+    broadcast_frame(frame_buf, (size_t)n, now_us());
 }
 
 // ---- OSD / telemetry sniffing (same as WTFView-Android wtf_forwarder) ----
@@ -473,10 +520,10 @@ int main(int argc, char **argv) {
             client_t *c = &clients[i];
             if (ci[i] < 0 || c->fd < 0) continue;
             short re = p[ci[i]].revents;
-            if (re & POLLIN) {   // clients don't send anything; detect EOF
-                char junk[256];
-                ssize_t r = recv(c->fd, junk, sizeof junk, MSG_DONTWAIT);
+            if (re & POLLIN) {   // clock pings; also detects EOF
+                ssize_t r = recv(c->fd, c->rx + c->rx_len, sizeof c->rx - c->rx_len, MSG_DONTWAIT);
                 if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { close_client(c, "eof"); continue; }
+                if (r > 0) on_client_data(c, (size_t)r);
             }
             if (re & (POLLERR | POLLHUP)) { close_client(c, "hup"); continue; }
             if (re & POLLOUT) flush_client(c);

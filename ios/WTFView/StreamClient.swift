@@ -8,13 +8,20 @@ enum WTFVPort {
     static let airTelemetry: UInt16 = 7655  // msp-osd DATA packet (temp, voltage, FC variant)
     static let osd: UInt16 = 7656           // LZ4 compressed MSP DisplayPort grid
     static let goggles: UInt16 = 7650       // goggles battery mV + temperature
+    static let stamp: UInt16 = 7662         // u64 µs (goggles clock) when the next frame left dji_gls
+    static let ping: UInt16 = 7663          // clock ping: we send u64 our µs, goggles echo it + u64 theirs
 }
+
+/// Monotonic microseconds on this device (same clock as `DispatchTime`).
+func nowMicros() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
 
 protocol StreamClientDelegate: AnyObject {
     /// Called on the client's queue.
     func streamClient(_ client: StreamClient, didChange state: StreamClient.State)
-    /// A complete Annex-B H.264 frame. Called on the client's queue.
-    func streamClient(_ client: StreamClient, didReceiveFrame frame: [UInt8])
+    /// A complete Annex-B H.264 frame. `sentAt` is when it left the goggles' video
+    /// pipeline, converted to `nowMicros()` time (nil until the clocks are synced).
+    /// Called on the client's queue.
+    func streamClient(_ client: StreamClient, didReceiveFrame frame: [UInt8], sentAt: UInt64?)
     /// Any non-video packet. Called on the client's queue.
     func streamClient(_ client: StreamClient, didReceive port: UInt16, payload: ArraySlice<UInt8>)
 }
@@ -43,6 +50,13 @@ final class StreamClient {
 
     private(set) var bytesReceived = 0
 
+    // Clock sync with the goggles (NTP style): keep the offset from the ping with the
+    // shortest round trip among the recent ones, as that one was delayed least.
+    private var pingTimer: DispatchSourceTimer?
+    private var clockSamples: [(rtt: Int64, offset: Int64)] = []
+    private var clockOffset: Int64?          // goggles µs - our µs
+    private var pendingStamp: UInt64?
+
     init(host: String, port: UInt16) {
         self.host = host
         self.port = port
@@ -63,6 +77,7 @@ final class StreamClient {
         queue.async {
             self.running = false
             self.generation += 1
+            self.stopPings()
             self.connection?.cancel()
             self.connection = nil
             self.report(.stopped)
@@ -81,6 +96,10 @@ final class StreamClient {
         buffer.removeAll(keepingCapacity: true)
         readIndex = 0
         frame.removeAll(keepingCapacity: true)
+        stopPings()
+        clockSamples.removeAll()
+        clockOffset = nil
+        pendingStamp = nil
 
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -107,6 +126,7 @@ final class StreamClient {
             case .ready:
                 self.report(.connected)
                 self.receive(on: conn, gen: gen)
+                self.startPings(on: conn, gen: gen)
             case .waiting(let error):
                 self.report(.failed(Self.describe(error)))
                 self.retry(gen: gen)
@@ -122,12 +142,52 @@ final class StreamClient {
 
     private func retry(gen: Int) {
         guard gen == generation else { return }
+        stopPings()
         connection?.cancel()
         connection = nil
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self = self, self.running, gen == self.generation else { return }
             self.connect()
         }
+    }
+
+    private func startPings(on conn: NWConnection, gen: Int) {
+        stopPings()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(500))
+        timer.setEventHandler { [weak self, weak conn] in
+            guard let self = self, let conn = conn, gen == self.generation else { return }
+            var packet: [UInt8] = [0x57, 0x54, 0x46, 0x56,
+                                   UInt8(WTFVPort.ping & 0xFF), UInt8(WTFVPort.ping >> 8), 8, 0]
+            let t = nowMicros()
+            for i in 0..<8 { packet.append(UInt8(truncatingIfNeeded: t >> (8 * UInt64(i)))) }
+            conn.send(content: Data(packet), completion: .idempotent)
+        }
+        timer.resume()
+        pingTimer = timer
+    }
+
+    private func stopPings() {
+        pingTimer?.cancel()
+        pingTimer = nil
+    }
+
+    private static func le64(_ p: ArraySlice<UInt8>, _ at: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v |= UInt64(p[p.startIndex + at + i]) << (8 * UInt64(i)) }
+        return v
+    }
+
+    private func onPong(_ payload: ArraySlice<UInt8>) {
+        guard payload.count == 16 else { return }
+        let t1 = Int64(nowMicros())
+        let t0 = Int64(Self.le64(payload, 0))
+        let server = Int64(Self.le64(payload, 8))
+        let rtt = t1 - t0
+        guard rtt >= 0, rtt < 2_000_000 else { return }
+        clockSamples.append((rtt, server - (t0 + t1) / 2))
+        if clockSamples.count > 20 { clockSamples.removeFirst() }   // last ~10 s
+        clockOffset = clockSamples.min { $0.rtt < $1.rtt }?.offset
     }
 
     private func receive(on conn: NWConnection, gen: Int) {
@@ -181,8 +241,17 @@ final class StreamClient {
             frame.append(contentsOf: payload)
         case WTFVPort.videoEnd:
             frame.append(contentsOf: payload)
-            delegate?.streamClient(self, didReceiveFrame: frame)
+            var sentAt: UInt64?
+            if let stamp = pendingStamp, let offset = clockOffset {
+                sentAt = UInt64(max(0, Int64(stamp) - offset))
+            }
+            pendingStamp = nil
+            delegate?.streamClient(self, didReceiveFrame: frame, sentAt: sentAt)
             frame.removeAll(keepingCapacity: true)
+        case WTFVPort.stamp:
+            if payload.count == 8 { pendingStamp = Self.le64(payload, 0) }
+        case WTFVPort.ping:
+            onPong(payload)
         default:
             delegate?.streamClient(self, didReceive: port, payload: payload)
         }

@@ -95,7 +95,7 @@ final class SettingsViewController: UITableViewController, UITextFieldDelegate {
         case .connection: return 2
         case .display: return 4
         case .gps: return settings.lastGps == nil ? 1 : 3
-        case .stream: return 3
+        case .stream: return 4
         case .about: return 3
         }
     }
@@ -127,6 +127,9 @@ final class SettingsViewController: UITableViewController, UITextFieldDelegate {
             switch row {
             case 0: c.text = "Video"; c.secondaryText = String(format: "%.0f fps, %.1f Mbit/s", t.fps, t.mbps)
             case 1: c.text = "Flight controller"; c.secondaryText = t.fcVariant.isEmpty ? "--" : t.fcVariant
+            case 2:
+                c.text = "Delay (goggles → screen)"
+                c.secondaryText = t.delayMs.map { "\($0) ms, max \(t.delayMaxMs ?? $0) ms" } ?? "--"
             default: c.text = "Frames received"; c.secondaryText = "\(t.framesTotal)"
             }
         case (.about, 0):
