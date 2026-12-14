@@ -27,12 +27,12 @@ jobs:
       - name: Build
         working-directory: ios
         run: |
+          set -o pipefail
           xcodebuild -project WTFView.xcodeproj -scheme WTFView -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build | tee build.log | grep -E '(error|warning: .*WTFView|BUILD)' || true
-          test "${PIPESTATUS[0]}" -eq 0
+            build | tee build.log | { grep -E '(error|warning: .*WTFView|BUILD)' || true; }
 
       - name: Package IPA
         working-directory: ios
