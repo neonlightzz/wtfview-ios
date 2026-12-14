@@ -7,13 +7,8 @@ on:
 
 jobs:
   build:
-    # Apple Silicon runners are often queued for a long time: ask for an Intel
-    # Mac at the same time. Both make the same IPA; use whichever finishes first.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15-intel, macos-15]
-    runs-on: ${{ matrix.runner }}
+    # Intel Mac: Apple Silicon runners are often queued for a long time.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -43,10 +38,10 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: WTFView-unsigned-ipa-${{ matrix.runner }}
+          name: WTFView-unsigned-ipa
           path: ios/WTFView-unsigned.ipa
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: build-log-${{ matrix.runner }}
+          name: build-log
           path: ios/build.log
