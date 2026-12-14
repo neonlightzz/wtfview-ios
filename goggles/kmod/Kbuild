@@ -1,0 +1,9 @@
+# Out-of-tree build of the upstream CDC-ECM USB gadget function for the
+# DJI FPV Goggles V2 kernel (4.9.130-rt125, configfs gadget). See build.sh.
+# (f_ncm was tried too: it crashes in its data path on this kernel, don't use it.)
+ccflags-y := -I$(srctree)/drivers/usb/gadget/function -I$(srctree)/drivers/usb/gadget \
+             -Wno-error -Wno-missing-attributes -Wno-attribute-alias
+obj-m := usb_f_ecm.o
+usb_f_ecm-y := f_ecm.o
+# Keep the kernel's struct layouts (FUNCTION_TRACER=y) but don't emit mcount calls.
+CFLAGS_REMOVE_f_ecm.o = -pg

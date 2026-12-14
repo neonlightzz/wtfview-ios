@@ -1,0 +1,7 @@
+ios/WTFView.xcodeproj/
+ios/build/
+ios/Payload/
+*.ipa
+# kernel module build output: keep only the module itself
+goggles/kmod/out/*
+!goggles/kmod/out/usb_f_ecm.ko

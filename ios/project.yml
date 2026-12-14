@@ -1,0 +1,60 @@
+name: WTFView
+options:
+  bundleIdPrefix: com.jersnet
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  WTFView:
+    type: application
+    platform: iOS
+    sources:
+      - path: WTFView
+        excludes:
+          - "OSD"
+      - path: WTFView/OSD
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jersnet.wtfview
+        PRODUCT_NAME: WTFView
+        SWIFT_OBJC_BRIDGING_HEADER: WTFView/WTFView-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GCC_OPTIMIZATION_LEVEL: "3"
+        ENABLE_BITCODE: "NO"
+    info:
+      path: WTFView/Info.plist
+      properties:
+        CFBundleDisplayName: WTFView
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
+        NSLocalNetworkUsageDescription: WTFView receives live video from your DJI FPV Goggles over the USB Ethernet link.
+        UIApplicationSupportsIndirectInputEvents: true
+        LSApplicationQueriesSchemes:
+          - comgooglemaps
+schemes:
+  WTFView:
+    build:
+      targets:
+        WTFView: all
+    run:
+      config: Debug
+    archive:
+      config: Release
