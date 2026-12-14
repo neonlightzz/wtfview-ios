@@ -1,14 +1,22 @@
 import AVFoundation
 import CoreMedia
+import VideoToolbox
 
-/// Turns Annex-B H.264 frames (one access unit each, as the goggles produce them:
-/// [SPS PPS IDR] once per second, otherwise [AUD slice]) into CMSampleBuffers
-/// for an AVSampleBufferDisplayLayer, displayed immediately for minimum latency.
+/// Decodes Annex-B H.264 frames (one access unit each, as the goggles produce them:
+/// [SPS PPS IDR] once per second, otherwise [AUD slice]) with a VTDecompressionSession
+/// and shows every decoded picture at once on an AVSampleBufferDisplayLayer.
+///
+/// Decoding ourselves (instead of handing compressed frames to the layer) matters for
+/// latency: the goggles' SPS has no VUI bitstream_restriction, so a decoder that may
+/// reorder frames holds several back "in case". VideoToolbox without temporal
+/// processing emits each picture in decode order as soon as it is decoded.
 final class H264Decoder {
     private let layer: AVSampleBufferDisplayLayer
     private var sps: [UInt8] = []
     private var pps: [UInt8] = []
     private var format: CMVideoFormatDescription?
+    private var session: VTDecompressionSession?
+    private var imageFormat: CMVideoFormatDescription?
     private var waitForKeyframe = true
 
     private(set) var framesDecoded = 0
@@ -21,7 +29,49 @@ final class H264Decoder {
     /// Drop state after a reconnect so we restart cleanly at the next keyframe.
     func reset() {
         waitForKeyframe = true
+        invalidateSession()
         layer.flush()
+    }
+
+    private func invalidateSession() {
+        if let s = session {
+            VTDecompressionSessionInvalidate(s)
+        }
+        session = nil
+    }
+
+    private func makeSession(_ format: CMVideoFormatDescription) -> VTDecompressionSession? {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        ]
+        var s: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault, formatDescription: format, decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
+        guard status == noErr, let session = s else { return nil }
+        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        return session
+    }
+
+    /// Wraps a decoded picture in a sample buffer the layer shows immediately.
+    private func display(_ image: CVImageBuffer) {
+        if imageFormat == nil || !CMVideoFormatDescriptionMatchesImageBuffer(imageFormat!, imageBuffer: image) {
+            var f: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image, formatDescriptionOut: &f)
+            imageFormat = f
+        }
+        guard let fmt = imageFormat else { return }
+        var timing = CMSampleTimingInfo(duration: .invalid,
+                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image,
+                                                       formatDescription: fmt, sampleTiming: &timing,
+                                                       sampleBufferOut: &sample) == noErr,
+              let sample = sample else { return }
+        Self.setDisplayImmediately(sample)
+        layer.enqueue(sample)
     }
 
     func decode(frame: [UInt8]) {
@@ -50,6 +100,7 @@ final class H264Decoder {
         }
         if format == nil && !sps.isEmpty && !pps.isEmpty {
             format = makeFormat()
+            invalidateSession()
         }
         guard let format = format, !units.isEmpty else { return }
         if waitForKeyframe {
@@ -57,8 +108,26 @@ final class H264Decoder {
             waitForKeyframe = false
         }
         guard let sample = makeSample(units: units, format: format) else { return }
-        layer.enqueue(sample)
-        framesDecoded += 1
+        if session == nil { session = makeSession(format) }
+        guard let session = session else { return }
+
+        var decodeFailed = false
+        let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
+                                                       flags: [._1xRealTimePlayback],
+                                                       infoFlagsOut: nil) { [weak self] status, _, image, _, _ in
+            guard let self = self else { return }
+            if status == noErr, let image = image {
+                self.display(image)
+                self.framesDecoded += 1
+            } else {
+                decodeFailed = true
+            }
+        }
+        if status != noErr || decodeFailed {
+            // e.g. kVTInvalidSessionErr after the app was in the background: start over
+            if status == kVTInvalidSessionErr { invalidateSession() }
+            waitForKeyframe = true
+        }
     }
 
     private func layerNeedsFlush() -> Bool {
@@ -118,6 +187,10 @@ final class H264Decoder {
             sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
               let sample = sample else { return nil }
 
+        return sample
+    }
+
+    private static func setDisplayImmediately(_ sample: CMSampleBuffer) {
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
@@ -125,7 +198,6 @@ final class H264Decoder {
                                  Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
-        return sample
     }
 
     /// Splits an Annex-B buffer on 00 00 01 / 00 00 00 01 start codes.

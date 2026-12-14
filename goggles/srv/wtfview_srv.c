@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
@@ -32,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -39,19 +41,37 @@
 
 #define TAP_NAME "wtfview_tap"
 #define MAX_CLIENTS 4
-#define CLIENT_BUF (3 << 20)
 #define MAX_FRAME (1 << 20)
 #define CHUNK 60000
+
+// Per client there are two queues: small OSD/telemetry packets ("ctrl") always go
+// out first, at the next packet boundary, so the OSD never waits behind video.
+// Video latency is capped: when more than MAX_LAG bytes of video are waiting
+// (our queue + the kernel's socket queue, ~150 ms at 21 Mbit/s), frames are
+// skipped until the next keyframe instead of letting a delay build up.
+#define CTRL_BUF (64 << 10)
+#define VIDEO_BUF (2 << 20)
+#define MAX_LAG (384 << 10)
+#define SOCK_SNDBUF (128 << 10)
 
 #define PORT_VIDEO_END 7660
 #define PORT_VIDEO_MORE 7661
 
 typedef struct {
-    int fd;
     uint8_t *buf;
     size_t off, len;      // pending bytes are buf[off .. off+len)
-    int wait_sps;         // drop video until a frame that starts with SPS
-    unsigned long frames, dropped;
+    size_t cap;
+} queue_t;
+
+typedef struct {
+    int fd;
+    char addr[16];
+    queue_t ctrl, vid;
+    queue_t *cur;         // queue whose packet(s) are being sent, NULL at a packet boundary
+    size_t left;          // bytes of cur still to send before the next boundary
+    int in_flight_end;    // the video packet in flight is the last chunk of its frame
+    int wait_sps;         // skip video until a frame that starts with SPS
+    unsigned long frames, dropped, ctrl_sent, ctrl_dropped;
 } client_t;
 
 static client_t clients[MAX_CLIENTS];
@@ -75,36 +95,77 @@ static void logf_(const char *fmt, ...) {
 
 static int nonblock(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
 
-static size_t free_space(client_t *c) { return CLIENT_BUF - c->len; }
+static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
-// Append one WTFV packet; caller checked space.
-static void put_pkt(client_t *c, uint16_t port, const uint8_t *p, uint16_t n) {
-    if (c->off + c->len + 8 + n > CLIENT_BUF) {   // compact
-        memmove(c->buf, c->buf + c->off, c->len);
-        c->off = 0;
+// Append one WTFV packet; returns 0 when the queue is full.
+static int q_put(queue_t *q, uint16_t port, const uint8_t *p, uint16_t n) {
+    if (q->len + 8 + n > q->cap) return 0;
+    if (q->off + q->len + 8 + n > q->cap) {   // compact
+        memmove(q->buf, q->buf + q->off, q->len);
+        q->off = 0;
     }
-    uint8_t *w = c->buf + c->off + c->len;
+    uint8_t *w = q->buf + q->off + q->len;
     w[0] = 'W'; w[1] = 'T'; w[2] = 'F'; w[3] = 'V';
     w[4] = port & 0xff; w[5] = port >> 8;
     w[6] = n & 0xff; w[7] = n >> 8;
     memcpy(w + 8, p, n);
-    c->len += 8 + (size_t)n;
+    q->len += 8 + (size_t)n;
+    return 1;
 }
 
-static void flush_client(client_t *c);
+static size_t sock_outq(int fd) {
+    int v = 0;
+    return ioctl(fd, SIOCOUTQ, &v) == 0 && v > 0 ? (size_t)v : 0;
+}
 
 static void close_client(client_t *c, const char *why) {
-    logf_("client %d closed (%s): %lu frames sent, %lu dropped", c->fd, why, c->frames, c->dropped);
+    logf_("client %s closed (%s): %lu frames sent, %lu skipped, %lu osd/telemetry sent, %lu lost",
+          c->addr, why, c->frames, c->dropped, c->ctrl_sent, c->ctrl_dropped);
     close(c->fd);
     c->fd = -1;
-    c->off = c->len = 0;
+    c->ctrl.off = c->ctrl.len = c->vid.off = c->vid.len = 0;
+    c->cur = NULL;
+    c->left = 0;
 }
+
+static void flush_client(client_t *c) {
+    while (c->fd >= 0) {
+        if (!c->left) {
+            if (c->ctrl.len) {                       // OSD first: every whole packet queued
+                c->cur = &c->ctrl;
+                c->left = c->ctrl.len;
+            } else if (c->vid.len) {                 // then one video packet
+                const uint8_t *h = c->vid.buf + c->vid.off;
+                c->cur = &c->vid;
+                c->left = 8 + (size_t)le16(h + 6);
+                c->in_flight_end = le16(h + 4) == PORT_VIDEO_END;
+            } else {
+                c->cur = NULL;
+                return;
+            }
+        }
+        queue_t *q = c->cur;
+        ssize_t w = send(c->fd, q->buf + q->off, c->left, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+            close_client(c, strerror(errno));
+            return;
+        }
+        q->off += (size_t)w;
+        q->len -= (size_t)w;
+        c->left -= (size_t)w;
+        if (q->len == 0) q->off = 0;
+    }
+}
+
+static int pending(const client_t *c) { return c->ctrl.len || c->vid.len; }
 
 static void broadcast_small(uint16_t port, const uint8_t *p, uint16_t n) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         client_t *c = &clients[i];
-        if (c->fd < 0 || free_space(c) < (size_t)n + 8) continue;
-        put_pkt(c, port, p, n);
+        if (c->fd < 0) continue;
+        if (q_put(&c->ctrl, port, p, n)) c->ctrl_sent++;
+        else c->ctrl_dropped++;
         flush_client(c);
     }
 }
@@ -117,14 +178,34 @@ static int starts_with_sps(const uint8_t *f, size_t n) {
     return 0;
 }
 
+// Drop queued video that has not started sending, but finish the frame in flight
+// so the client never sees half a frame glued to the next one.
+static void purge_video(client_t *c) {
+    queue_t *q = &c->vid;
+    size_t keep = 0;
+    if (c->cur == q && c->left) {
+        keep = c->left;                             // rest of the packet in flight
+        int frame_done = c->in_flight_end;
+        while (!frame_done && keep + 8 <= q->len) { // then up to the end of its frame
+            const uint8_t *h = q->buf + q->off + keep;
+            frame_done = le16(h + 4) == PORT_VIDEO_END;
+            keep += 8 + (size_t)le16(h + 6);
+        }
+    }
+    q->len = keep;
+    if (!keep) q->off = 0;
+}
+
 static void broadcast_frame(const uint8_t *f, size_t n) {
     int sps = starts_with_sps(f, n);
     size_t need = n + 8 * (n / CHUNK + 1);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         client_t *c = &clients[i];
         if (c->fd < 0) continue;
-        if (c->wait_sps && !sps) continue;
-        if (free_space(c) < need) {   // client too slow: drop until the next keyframe
+        if (c->wait_sps && !sps) { c->dropped++; continue; }
+        if (sps && c->vid.len + sock_outq(c->fd) > MAX_LAG) purge_video(c);   // fresh start
+        size_t lag = c->vid.len + sock_outq(c->fd);
+        if (lag > MAX_LAG || c->vid.len + need > c->vid.cap) {   // phone behind: skip to next keyframe
             c->dropped++;
             c->wait_sps = 1;
             continue;
@@ -132,24 +213,10 @@ static void broadcast_frame(const uint8_t *f, size_t n) {
         c->wait_sps = 0;
         for (size_t o = 0; o < n; o += CHUNK) {
             size_t k = n - o < CHUNK ? n - o : CHUNK;
-            put_pkt(c, o + k < n ? PORT_VIDEO_MORE : PORT_VIDEO_END, f + o, (uint16_t)k);
+            q_put(&c->vid, o + k < n ? PORT_VIDEO_MORE : PORT_VIDEO_END, f + o, (uint16_t)k);
         }
         c->frames++;
         flush_client(c);
-    }
-}
-
-static void flush_client(client_t *c) {
-    while (c->fd >= 0 && c->len > 0) {
-        ssize_t w = send(c->fd, c->buf + c->off, c->len, MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
-            close_client(c, strerror(errno));
-            return;
-        }
-        c->off += (size_t)w;
-        c->len -= (size_t)w;
-        if (c->len == 0) c->off = 0;
     }
 }
 
@@ -200,15 +267,24 @@ static void accept_client(void) {
     for (int i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd < 0) { slot = i; break; }
     if (slot < 0) { close(fd); return; }
     nonblock(fd);
-    int one = 1, sb = 1 << 20;
+    int one = 1, sb = SOCK_SNDBUF, idle = 2, intvl = 1, cnt = 3;
+    unsigned int user_timeout = 3000;   // ms: a pulled cable sends no FIN, notice it fast
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof user_timeout);
     client_t *c = &clients[slot];
     c->fd = fd;
-    c->off = c->len = 0;
+    snprintf(c->addr, sizeof c->addr, "%s", inet_ntoa(peer.sin_addr));
+    c->ctrl.off = c->ctrl.len = c->vid.off = c->vid.len = 0;
+    c->cur = NULL;
+    c->left = 0;
     c->wait_sps = 1;
-    c->frames = c->dropped = 0;
-    logf_("client %d from %s", fd, inet_ntoa(peer.sin_addr));
+    c->frames = c->dropped = c->ctrl_sent = c->ctrl_dropped = 0;
+    logf_("client %s connected", c->addr);
     maybe_request_session();
 }
 
@@ -286,8 +362,9 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         clients[i].fd = -1;
-        clients[i].buf = malloc(CLIENT_BUF);
-        if (!clients[i].buf) return 1;
+        clients[i].ctrl = (queue_t){malloc(CTRL_BUF), 0, 0, CTRL_BUF};
+        clients[i].vid = (queue_t){malloc(VIDEO_BUF), 0, 0, VIDEO_BUF};
+        if (!clients[i].ctrl.buf || !clients[i].vid.buf) return 1;
     }
     tap_listen = listen_tap();
     tcp_listen = listen_tcp(port);
@@ -310,7 +387,7 @@ int main(int argc, char **argv) {
             ci[i] = -1;
             if (clients[i].fd < 0) continue;
             ci[i] = np;
-            p[np++] = (struct pollfd){clients[i].fd, (short)(POLLIN | (clients[i].len ? POLLOUT : 0)), 0};
+            p[np++] = (struct pollfd){clients[i].fd, (short)(POLLIN | (pending(&clients[i]) ? POLLOUT : 0)), 0};
         }
         poll(p, (nfds_t)np, 200);
 
@@ -351,6 +428,13 @@ int main(int argc, char **argv) {
                   (tap_frames - last_frames) / (double)(now - last_stats));
             last_frames = tap_frames;
             last_stats = now;
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+                client_t *c = &clients[i];
+                if (c->fd < 0) continue;
+                logf_("  client %s: %lu frames sent, %lu skipped, lag %zu KB, osd/telemetry %lu sent %lu lost",
+                      c->addr, c->frames, c->dropped, (c->vid.len + sock_outq(c->fd)) >> 10,
+                      c->ctrl_sent, c->ctrl_dropped);
+            }
         }
     }
 }
