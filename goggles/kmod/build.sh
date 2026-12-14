@@ -58,7 +58,12 @@ sed -i '/\t\tecm_opts->bound = true;/{n;a \
 \tif (status)\
 \t\treturn status;
 }' "$HERE/out/f_ecm.c"
-grep -q WTF_NETDEV_PRIV_OFF "$HERE/out/f_ecm.c" && grep -q 'status = wtf_check_eth_dev' "$HERE/out/f_ecm.c" || { echo "f_ecm patch failed"; exit 1; }
+# Name the interface wtf0, not usb0: DJI's dji_sys treats any "usb*" network
+# interface as a USB device plugged into the goggles, fails to read its modalias,
+# asserts and restarts every ~5 s for as long as the interface exists.
+sed -i 's/opts->net = gether_setup_default();/opts->net = gether_setup_name_default("wtf");/' "$HERE/out/f_ecm.c"
+grep -q WTF_NETDEV_PRIV_OFF "$HERE/out/f_ecm.c" && grep -q 'status = wtf_check_eth_dev' "$HERE/out/f_ecm.c" \
+  && grep -q 'gether_setup_name_default("wtf")' "$HERE/out/f_ecm.c" || { echo "f_ecm patch failed"; exit 1; }
 cp "$HERE/Kbuild" "$HERE/out/Kbuild"
 make -s -C "$KSRC" M="$HERE/out" HOSTCFLAGS="-fcommon -std=gnu89 -w" modules
 for k in "$HERE"/out/*.ko; do

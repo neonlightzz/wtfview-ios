@@ -177,11 +177,11 @@ stop)
 diag)
   cat "$RUN/diag.log" 2>/dev/null
   echo "--- kernel"
-  dmesg | busybox grep -i -E 'ecm|usb0|configfs-gadget|USB_STATE|dwc3' | busybox tail -25
+  dmesg | busybox grep -i -E 'ecm|wtf0|configfs-gadget|USB_STATE|dwc3' | busybox tail -25
   ;;
 status)
   ls -l $C | grep ' f[0-9]'
-  ifconfig usb0 2>/dev/null | grep -E 'inet|RX bytes'
+  ifconfig wtf0 2>/dev/null | grep -E 'inet|RX bytes'
   busybox ps | grep -E 'udhcpd|wtfview_srv|httpd' | grep -v grep
   tail -5 "$RUN/srv.log" 2>/dev/null
   ;;
